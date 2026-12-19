@@ -1,0 +1,23 @@
+# Pilot/grid cell: conditioning off (blind ablation: shared task text, zeroed state; embodiment id collapsed to 0); head l2. Seed is set by scripts/run_grid.py (--seeds), not here.
+# Mixed embodiments: svla_so101_pickplace (6-D) + aloha_sim_insertion_human (14-D), one shared model.
+# Image 64px is the ChunkDataset default in build_from_config (not a config field in this slice).
+name: grid_off_l2
+seed: 0
+datasets: [svla_so101_pickplace, aloha_sim_insertion_human]
+data_root: ../datasets
+horizon: 8
+head: l2
+flow_samples: 4
+flow_steps: 16
+backbone: tiny
+lora: false
+vision_frozen: true
+embodiment_conditioning: false
+blind_ablation: true
+lr: 0.001
+lr_vision: 0.0001
+steps: 400
+batch_size: 8
+checkpoint_every: 100
+device: cpu
+amp: false

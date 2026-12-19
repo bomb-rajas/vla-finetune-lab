@@ -187,7 +187,7 @@ def evaluate(policy, ds, cfg: RunConfig, device: torch.device, baseline: dict) -
         se, n = masked_sq_err(draws.mean(0), gt, mask)
         _add(mean_acc, emb, se, n)
         per_draw = torch.stack([masked_sq_err(d, gt, mask)[0] for d in draws])  # [K,B]
-        draw_se += per_draw.sum(1).double()
+        draw_se += per_draw.sum(1).cpu().double()  # MPS has no float64
         n_total += float(n.sum())
         best = per_draw.gather(0, per_draw.argmin(0, keepdim=True))[0]
         _add(best_acc, emb, best, n)

@@ -1,0 +1,19 @@
+# Tiny offline backbone, L2 head (ablation baseline), both embodiments, full fine-tune with frozen vision.
+name: tiny_l2
+seed: 0
+datasets: [svla_so101_pickplace, aloha_sim_insertion_human]
+data_root: ../datasets
+horizon: 16
+head: l2
+flow_samples: 4
+backbone: tiny
+lora: false
+vision_frozen: true
+embodiment_conditioning: true
+lr: 0.001
+lr_vision: 0.0001
+steps: 300
+batch_size: 8
+checkpoint_every: 100
+device: cpu
+amp: false

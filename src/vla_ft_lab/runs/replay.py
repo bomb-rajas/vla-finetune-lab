@@ -16,19 +16,19 @@ class ReplayReport:
     issues: list = field(default_factory=list)
 
 
-def _flatten(d: dict, prefix: str = "") -> dict:
+def flatten(d: dict, prefix: str = "") -> dict:
     out = {}
     for k, v in d.items():
         key = f"{prefix}{k}"
         if isinstance(v, dict):
-            out.update(_flatten(v, key + "."))
+            out.update(flatten(v, key + "."))
         else:
             out[key] = v
     return out
 
 
 def compare_metrics(stored: dict, fresh: dict, tol: float) -> list:
-    a, b = _flatten(stored), _flatten(fresh)
+    a, b = flatten(stored), flatten(fresh)
     issues = []
     if a.keys() != b.keys():
         issues.append(f"metric keys differ: {sorted(a.keys() ^ b.keys())}")
@@ -46,8 +46,8 @@ def replay(manifest_path, builder=None) -> ReplayReport:
         issues.append("config hash mismatch: manifest config was edited")
     stored = {d["name"]: d for d in m["datasets"]}
     for d in dataset_info(cfg):
-        if d["info_sha256"] != stored.get(d["name"], {}).get("info_sha256"):
-            issues.append(f"dataset {d['name']} info.json changed since the run")
+        if d["files"] != stored.get(d["name"], {}).get("files"):
+            issues.append(f"dataset {d['name']} files changed since the run")
     if issues:
         return ReplayReport(False, issues)
     with tempfile.TemporaryDirectory() as tmp:

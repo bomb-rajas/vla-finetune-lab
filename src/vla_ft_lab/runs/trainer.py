@@ -5,6 +5,8 @@ model, optimizer and step. Metrics are on normalised actions; padded dims (actio
 """
 import json
 import os
+import resource
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -15,14 +17,31 @@ from vla_ft_lab.runs.config import RunConfig
 
 TASK_TOKENS = 32  # byte-level task tokens for the offline TinyVLM (vocab 256)
 EMB_DIM, HIDDEN = 32, 256
+SHARED_TASK = "shared task"  # blind ablation: identical task text for every embodiment
 
 
 def step_seed(seed: int, step: int) -> int:
     return seed * 100003 + step
 
 
-def batch_indices(seed: int, step: int, n: int, batch_size: int) -> np.ndarray:
-    return np.random.default_rng(step_seed(seed, step)).integers(0, n, size=batch_size)
+def batch_indices(seed: int, step: int, n: int, batch_size: int, probs=None) -> np.ndarray:
+    rng = np.random.default_rng(step_seed(seed, step))
+    if probs is None:
+        return rng.integers(0, n, size=batch_size)
+    return rng.choice(n, size=batch_size, p=probs)
+
+
+def window_probs(sizes: list[int], alpha: float, weights: list[float] | None):
+    """Per-window sampling probability. Dataset i gets mass ∝ N_i^alpha * w_i, split evenly over its N_i windows.
+    Returns None for the default (alpha=1, no weights): uniform over all windows, the original draw."""
+    if alpha == 1.0 and weights is None:
+        return None
+    if min(sizes) == 0:
+        raise ValueError("sampler got an empty dataset")
+    w = np.ones(len(sizes)) if weights is None else np.asarray(weights, dtype=float)
+    mass = np.asarray(sizes, dtype=float) ** alpha * w
+    mass /= mass.sum()
+    return np.concatenate([np.full(n, m / n) for n, m in zip(sizes, mass)])
 
 
 def resolve_device(name: str) -> torch.device:
@@ -57,6 +76,18 @@ def build_optimizer(policy: torch.nn.Module, cfg: RunConfig) -> torch.optim.Opti
     return torch.optim.AdamW(groups)
 
 
+def param_stats(policy: torch.nn.Module) -> dict:
+    total = sum(p.numel() for p in policy.parameters())
+    trainable = sum(p.numel() for p in policy.parameters() if p.requires_grad)
+    return {"total": total, "trainable": trainable, "trainable_pct": 100.0 * trainable / total}
+
+
+def peak_rss_mb() -> float:
+    """Peak RSS of this process so far (not per run). ru_maxrss is bytes on macOS, KiB on Linux."""
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return r / 2**20 if sys.platform == "darwin" else r / 2**10
+
+
 def train(policy, train_ds, cfg: RunConfig, out_dir, device: torch.device, resume: bool = True) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -72,23 +103,30 @@ def train(policy, train_ds, cfg: RunConfig, out_dir, device: torch.device, resum
 
     use_amp = amp_enabled(cfg, device)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    probs = window_probs(getattr(train_ds, "sizes", [len(train_ds)]), cfg.sampling_alpha, cfg.dataset_weights)
+    n = len(train_ds)
     policy.train()
     while step < cfg.steps:
-        idx = batch_indices(cfg.seed, step, len(train_ds), cfg.batch_size)
-        batch = to_device(collate([train_ds[int(i)] for i in idx]), device)
         torch.manual_seed(step_seed(cfg.seed, step))
-        with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
-            loss = policy.loss(batch)
         opt.zero_grad(set_to_none=True)
-        scaler.scale(loss).backward()
+        step_loss = 0.0
+        for j in range(cfg.grad_accum):
+            idx = batch_indices(cfg.seed, step * cfg.grad_accum + j, n, cfg.batch_size, probs)
+            batch = to_device(collate([train_ds[int(i)] for i in idx]), device)
+            with torch.autocast(device.type, dtype=torch.float16, enabled=use_amp):
+                loss = policy.loss(batch)
+            scaler.scale(loss / cfg.grad_accum).backward()
+            step_loss += float(loss.detach()) / cfg.grad_accum
         scaler.step(opt)
         scaler.update()
-        losses.append(float(loss.detach()))
+        losses.append(step_loss)
         step += 1
         if step % cfg.checkpoint_every == 0 or step == cfg.steps:
             tmp = ckpt_path.with_suffix(".tmp")
             torch.save({"step": step, "model": policy.state_dict(), "optim": opt.state_dict(), "losses": losses}, tmp)
             os.replace(tmp, ckpt_path)
+    # rewritten from the full loss list, so a resume never duplicates steps
+    (out / "metrics.jsonl").write_text("".join(json.dumps({"step": i + 1, "loss": v}) + "\n" for i, v in enumerate(losses)))
     return {"step": step, "losses": losses, "checkpoint": ckpt_path}
 
 
@@ -132,20 +170,25 @@ def mean_action_table(ds, chunk: int = 256) -> dict:
 
 @torch.no_grad()
 def evaluate(policy, ds, cfg: RunConfig, device: torch.device, baseline: dict) -> dict:
-    """Val RMSE on normalised actions. Flow: K draws, mean-of-K (headline) and best-of-K (per-sample pick).
-    L2: a single draw. Baseline: per-embodiment train mean."""
+    """Val RMSE on normalised actions. Flow: K draws. Headline is mean-of-K (`val_rmse`); `val_rmse_single_draw` is the
+    mean over the K draws of each draw's RMSE; `val_rmse_oracle_best_of_k` picks per sample the draw closest to ground
+    truth, so it uses the target and is a lower bound, not a usable predictor. L2: one draw. Baseline: train mean."""
     policy.eval()
     policy.to(device)
     torch.manual_seed(step_seed(cfg.seed, 10**9))
     k = cfg.flow_samples if cfg.head == "flow" else 1
     mean_acc, best_acc, base_acc = {}, {}, {}
+    draw_se = torch.zeros(k, dtype=torch.float64)
+    n_total = 0.0
     for start in range(0, len(ds), cfg.batch_size):
         batch = to_device(collate([ds[i] for i in range(start, min(start + cfg.batch_size, len(ds)))]), device)
         gt, mask, emb = batch["action"], batch["action_mask"], _emb_key(batch)
-        draws = torch.stack([policy.act(batch) for _ in range(k)])  # [K,B,H,D]
+        draws = torch.stack([policy.act(batch, steps=cfg.flow_steps) for _ in range(k)])  # [K,B,H,D]
         se, n = masked_sq_err(draws.mean(0), gt, mask)
         _add(mean_acc, emb, se, n)
         per_draw = torch.stack([masked_sq_err(d, gt, mask)[0] for d in draws])  # [K,B]
+        draw_se += per_draw.sum(1).double()
+        n_total += float(n.sum())
         best = per_draw.gather(0, per_draw.argmin(0, keepdim=True))[0]
         _add(best_acc, emb, best, n)
         base_pred = torch.stack([baseline[int(e)].to(device) for e in emb])
@@ -153,26 +196,36 @@ def evaluate(policy, ds, cfg: RunConfig, device: torch.device, baseline: dict) -
         _add(base_acc, emb, bse, bn)
     policy.train()
     mean, best, base = _pooled(mean_acc), _pooled(best_acc), _pooled(base_acc)
+    single = float(np.mean([_rmse(s, n_total) for s in draw_se.tolist()]))
     return {
         "val_rmse": mean["all"],
         "val_rmse_by_embodiment": mean["by_embodiment"],
-        "val_rmse_best_of_k": best["all"],
+        "val_rmse_single_draw": single,
+        "val_rmse_oracle_best_of_k": best["all"],
         "baseline_rmse": base["all"],
         "baseline_rmse_by_embodiment": base["by_embodiment"],
     }
 
 
 class _ModelInputs(Dataset):
-    """Adds byte-level task `tokens`; optionally collapses embodiment_id to 0 (conditioning off)."""
+    """Adds byte-level task `tokens`. With conditioning off, embodiment_id collapses to 0; with blind_ablation also
+    the task text is shared and the state zeroed. `embodiment` always keeps the true id for metric grouping."""
 
-    def __init__(self, ds, condition_on_embodiment: bool):
-        self.ds, self.cond = ds, condition_on_embodiment
+    def __init__(self, ds, condition_on_embodiment: bool, blind: bool = False):
+        self.ds, self.cond, self.blind = ds, condition_on_embodiment, blind
+
+    @property
+    def sizes(self) -> list[int]:
+        return [len(d) for d in getattr(self.ds, "datasets", [self.ds])]
 
     def __len__(self):
         return len(self.ds)
 
     def __getitem__(self, i):
         item = dict(self.ds[i])
+        if self.blind:
+            item["task"] = SHARED_TASK
+            item["state"] = torch.zeros_like(item["state"])
         ids = list(item["task"].encode("utf-8"))[:TASK_TOKENS]
         item["tokens"] = torch.tensor(ids + [0] * (TASK_TOKENS - len(ids)), dtype=torch.long)
         item["embodiment"] = item["embodiment_id"]
@@ -189,9 +242,9 @@ def build_from_config(cfg: RunConfig):
     if cfg.backbone != "tiny":
         raise NotImplementedError("hf backbone is not wired: needs its own processor tokens; unverified here")
     root = Path(cfg.data_root)
-    # Per-dataset normalisation is fitted on that dataset's train episodes (inside ChunkDataset).
-    train_parts = [ChunkDataset(str(root / n), "train", cfg.horizon, seed=cfg.seed) for n in cfg.datasets]
-    val_parts = [ChunkDataset(str(root / n), "val", cfg.horizon, seed=cfg.seed) for n in cfg.datasets]
+    # Episode split and per-dataset normalisation (fitted on train episodes) both use split_seed, not the train seed.
+    train_parts = [ChunkDataset(str(root / n), "train", cfg.horizon, seed=cfg.split_seed) for n in cfg.datasets]
+    val_parts = [ChunkDataset(str(root / n), "val", cfg.horizon, seed=cfg.split_seed) for n in cfg.datasets]
     backbone = TinyVLM()
     policy = VLAPolicy(backbone, n_embodiments=max(EMBODIMENT_IDS.values()) + 1, emb_dim=EMB_DIM,
                        horizon=cfg.horizon, state_dim=14, head=cfg.head, hidden=HIDDEN)
@@ -199,26 +252,43 @@ def build_from_config(cfg: RunConfig):
         apply_lora(policy.backbone, target_names=("proj",))  # TinyVLM has no q_proj/v_proj
     set_trainable(policy, vision=not cfg.vision_frozen, backbone=not cfg.lora, lora=cfg.lora)
     cond = cfg.embodiment_conditioning
-    return policy, _ModelInputs(ConcatDataset(train_parts), cond), _ModelInputs(ConcatDataset(val_parts), cond)
+    blind = cfg.blind_ablation
+    return policy, _ModelInputs(ConcatDataset(train_parts), cond, blind), _ModelInputs(ConcatDataset(val_parts), cond, blind)
 
 
 def run_experiment(cfg: RunConfig, out_dir, builder=None, resume: bool = True) -> dict:
-    """Build, train, evaluate, write manifest.json into out_dir. Returns the manifest dict."""
+    """Build, train, evaluate, write manifest.json into out_dir. Returns the manifest dict.
+    Deterministic algorithms are forced on for CPU runs only for the duration of the call; the caller's setting is restored."""
     from vla_ft_lab.runs.manifest import build_manifest, dataset_info, write_manifest
 
     builder = builder or build_from_config
     out = Path(out_dir)
     device = resolve_device(cfg.device)
-    if device.type == "cpu":
-        torch.use_deterministic_algorithms(True)
-    torch.manual_seed(cfg.seed)
-    policy, train_ds, val_ds = builder(cfg)
-    run = train(policy, train_ds, cfg, out, device, resume=resume)
-    metrics = evaluate(policy, val_ds, cfg, device, mean_action_table(train_ds))
-    losses = run["losses"]
-    k = max(1, len(losses) // 5)
-    metrics["train_loss_first_k"] = float(np.mean(losses[:k]))
-    metrics["train_loss_last_k"] = float(np.mean(losses[-k:]))
-    manifest = build_manifest(cfg, run["checkpoint"], device.type, metrics, dataset_info(cfg))
-    write_manifest(out / "manifest.json", manifest)
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        if device.type == "cpu":
+            torch.use_deterministic_algorithms(True)
+        deterministic = {
+            "torch_use_deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
+            "warn_only": torch.is_deterministic_algorithms_warn_only_enabled(),
+            "cudnn_deterministic": torch.backends.cudnn.deterministic,
+            "cudnn_benchmark": torch.backends.cudnn.benchmark,
+        }
+        torch.manual_seed(cfg.seed)
+        policy, train_ds, val_ds = builder(cfg)
+        model = param_stats(policy)
+        run = train(policy, train_ds, cfg, out, device, resume=resume)
+        metrics = evaluate(policy, val_ds, cfg, device, mean_action_table(train_ds))
+        losses = run["losses"]
+        k = max(1, len(losses) // 5)
+        metrics["train_loss_first_k"] = float(np.mean(losses[:k]))
+        metrics["train_loss_last_k"] = float(np.mean(losses[-k:]))
+        resources = {"peak_rss_mb": peak_rss_mb(),
+                     "peak_cuda_allocated_mb": torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None}
+        manifest = build_manifest(cfg, run["checkpoint"], device.type, metrics, dataset_info(cfg),
+                                  runtime={"deterministic": deterministic, "model": model, "resources": resources})
+        write_manifest(out / "manifest.json", manifest)
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
     return json.loads(json.dumps(manifest))

@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Reproducible VLA fine-tuning pipeline with a flow-matching action head"
 requires-python = ">=3.10"
 dependencies = [
+  "av>=12",  # data/video.py decodes LeRobot mp4 frames at load time
   "numpy>=1.26",
   "scipy>=1.11",
   "pandas>=2.1",
@@ -19,8 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 vlm = ["transformers>=4.45"]
-video = ["av>=12"]
-dev = ["pytest>=8", "av>=12"]  # data/video.py imports av at load time
+dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

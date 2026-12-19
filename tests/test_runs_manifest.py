@@ -23,7 +23,20 @@ def test_dataset_info_hashes_info_json(tmp_path, monkeypatch):
     info.write_text(json.dumps({"codebase_version": "v3.0"}))
     cfg = RunConfig.model_validate({"datasets": ["ds"]})
     (d,) = dataset_info(cfg)
-    assert d["info_sha256"] == sha256_file(info) and d["codebase_version"] == "v3.0"
+    assert d["files"]["meta/info.json"] == sha256_file(info) and d["codebase_version"] == "v3.0"
+
+
+def test_dataset_info_hashes_parquet_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data" / "ds"
+    for sub in ("meta", "meta/episodes/chunk-000", "data/chunk-000"):
+        (root / sub).mkdir(parents=True)
+    (root / "meta/info.json").write_text("{}")
+    (root / "meta/episodes/chunk-000/file-000.parquet").write_bytes(b"ep")
+    (root / "data/chunk-000/file-000.parquet").write_bytes(b"frames")
+    (d,) = dataset_info(RunConfig.model_validate({"datasets": ["ds"]}))
+    assert sorted(d["files"]) == ["data/chunk-000/file-000.parquet", "meta/episodes/chunk-000/file-000.parquet", "meta/info.json"]
+    assert d["files"]["data/chunk-000/file-000.parquet"] == sha256_file(root / "data/chunk-000/file-000.parquet")
 
 
 def test_dataset_info_missing_is_error(tmp_path, monkeypatch):

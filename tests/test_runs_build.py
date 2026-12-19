@@ -64,3 +64,38 @@ def test_flow_and_l2_evaluate_end_to_end(fixture_root):
         policy, train_ds, val_ds = build_from_config(c)
         m = evaluate(policy, val_ds, c, torch.device("cpu"), mean_action_table(train_ds))
         assert m["val_rmse"] >= 0 and set(m["val_rmse_by_embodiment"]) == {"0", "1"}
+
+
+def episodes_per_part(ds):
+    """Episode ids that have at least one window, per underlying dataset (episode ids repeat across datasets)."""
+    return [{ep for ep, _ in part.windows} for part in ds.ds.datasets]
+
+
+def test_train_and_val_windows_come_from_disjoint_episodes(fixture_root):
+    _, train_ds, val_ds = build_from_config(cfg(fixture_root))
+    for tr, va in zip(episodes_per_part(train_ds), episodes_per_part(val_ds)):
+        assert tr and va and not (tr & va)
+
+
+def test_val_episodes_do_not_depend_on_train_seed(fixture_root):
+    _, _, val_a = build_from_config(cfg(fixture_root, seed=0))
+    _, _, val_b = build_from_config(cfg(fixture_root, seed=7))
+    assert episodes_per_part(val_a) == episodes_per_part(val_b)
+
+
+def test_blind_ablation_removes_task_and_state_cues(fixture_root):
+    off = cfg(fixture_root, embodiment_conditioning=False)
+    blind = cfg(fixture_root, embodiment_conditioning=False, blind_ablation=True)
+    _, plain_ds, _ = build_from_config(off)
+    _, ds, _ = build_from_config(blind)
+    items = [ds[i] for i in range(len(ds))]
+    assert all(torch.equal(items[0]["tokens"], it["tokens"]) for it in items)
+    assert all(int(torch.count_nonzero(it["state"])) == 0 for it in items)
+    assert {int(it["embodiment"]) for it in items} == {0, 1}  # true embodiment kept for metric grouping
+    assert int(plain_ds[0]["state"].abs().sum()) > 0
+    assert len({tuple(plain_ds[i]["tokens"].tolist()) for i in range(len(plain_ds))}) > 1  # task text leaks without blind
+
+
+def test_dataset_sizes_exposed_for_sampler(fixture_root):
+    _, train_ds, _ = build_from_config(cfg(fixture_root))
+    assert train_ds.sizes == [len(p) for p in train_ds.ds.datasets] and all(s > 0 for s in train_ds.sizes)

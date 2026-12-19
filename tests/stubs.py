@@ -1,4 +1,4 @@
-"""Offline stand-ins for the data and model packages (owned by other agents)."""
+"""Offline stand-ins for the data and model packages so the run layer is tested without real data."""
 import numpy as np
 import torch
 from torch import nn
@@ -46,7 +46,7 @@ class StubPolicy(nn.Module):
         se, n = masked_sq_err(self._predict(batch), batch["action"], batch["action_mask"])
         return se.sum() / n.sum()
 
-    def act(self, batch):  # stochastic like a flow head
+    def act(self, batch, steps=None):  # stochastic like a flow head; steps is accepted and ignored
         return self._predict(batch) + 0.01 * torch.randn(len(batch["state"]), self.h, 14)
 
 

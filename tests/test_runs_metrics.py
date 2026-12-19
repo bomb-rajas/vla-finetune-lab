@@ -1,8 +1,9 @@
 import math
 
+import numpy as np
 import torch
 
-from vla_ft_lab.runs.trainer import masked_sq_err, step_seed, batch_indices
+from vla_ft_lab.runs.trainer import batch_indices, masked_sq_err, step_seed
 
 
 def test_masked_sq_err_ignores_padded_dims():
@@ -31,3 +32,9 @@ def test_step_seed_is_pure():
     b = batch_indices(0, 5, 100, 8)
     assert (a == b).all() and a.shape == (8,)
     assert (a != batch_indices(0, 6, 100, 8)).any()
+
+
+def test_batch_indices_with_probs_only_picks_supported_windows():
+    probs = np.zeros(10)
+    probs[3] = 1.0
+    assert (batch_indices(0, 1, 10, 6, probs) == 3).all()

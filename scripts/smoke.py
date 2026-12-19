@@ -22,16 +22,20 @@ def main() -> None:
                         batch_size=8, checkpoint_every=20, lr=1e-3, device="cpu")
         out = Path(tmp) / "run"
         m = run_experiment(cfg, out)
-        mt = m["final_metrics"]
+        mt, rt = m["final_metrics"], m["runtime"]
+        pm = rt["model"]
         assert mt["train_loss_last_k"] < mt["train_loss_first_k"], "loss did not decrease"
         report = replay(out / "manifest.json")
         assert report.ok, report.issues
         rows = [
             ("train loss (first k / last k)", f"{mt['train_loss_first_k']:.4f} / {mt['train_loss_last_k']:.4f}"),
             ("val RMSE, flow mean-of-4", f"{mt['val_rmse']:.4f}"),
-            ("val RMSE, flow best-of-4", f"{mt['val_rmse_best_of_k']:.4f}"),
+            ("val RMSE, flow single draw (mean of 4)", f"{mt['val_rmse_single_draw']:.4f}"),
+            ("val RMSE, flow oracle best-of-4 (uses targets)", f"{mt['val_rmse_oracle_best_of_k']:.4f}"),
             ("mean-action baseline RMSE", f"{mt['baseline_rmse']:.4f}"),
             ("val RMSE by embodiment (0=6-D, 1=14-D)", ", ".join(f"{k}: {v:.4f}" for k, v in mt["val_rmse_by_embodiment"].items())),
+            ("trainable params (share of total)", f"{pm['trainable']:,} of {pm['total']:,} ({pm['trainable_pct']:.1f}%)"),
+            ("peak RSS of this process (MB)", f"{rt['resources']['peak_rss_mb']:.0f}"),
             ("replay", "reproduced within " + f"{m['replay_tolerance']:g}"),
         ]
     w = max(len(r[0]) for r in rows)

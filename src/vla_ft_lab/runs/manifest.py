@@ -43,22 +43,27 @@ def package_versions() -> dict:
 
 
 def dataset_info(cfg: RunConfig) -> list[dict]:
+    """Per dataset: SHA-256 of meta/info.json and of every parquet file (episode metadata and frames). Videos are not hashed."""
     out = []
     for name in cfg.datasets:
         root = (Path(cfg.data_root) / name).resolve()
         info_path = root / "meta" / "info.json"
         if not info_path.exists():
             raise FileNotFoundError(f"dataset info missing: {info_path}")
+        parquets = [*root.glob("meta/episodes/**/*.parquet"), *root.glob("data/**/*.parquet")]
+        files = {p.relative_to(root).as_posix(): sha256_file(p) for p in sorted([info_path, *parquets])}
         out.append({
             "name": name,
             "path": str(root),
-            "info_sha256": sha256_file(info_path),
+            "files": files,
             "codebase_version": json.loads(info_path.read_text()).get("codebase_version"),
         })
     return out
 
 
-def build_manifest(cfg: RunConfig, checkpoint: Path, device: str, metrics: dict, datasets: list[dict]) -> dict:
+def build_manifest(cfg: RunConfig, checkpoint: Path, device: str, metrics: dict, datasets: list[dict],
+                   runtime: dict) -> dict:
+    """runtime holds non-replayed facts: deterministic flags, model parameter counts, process resources."""
     return {
         "schema": 1,
         "name": cfg.name,
@@ -71,6 +76,7 @@ def build_manifest(cfg: RunConfig, checkpoint: Path, device: str, metrics: dict,
         "device": device,
         "checkpoint": str(checkpoint.resolve()),
         "final_metrics": metrics,
+        "runtime": runtime,
         "replay_tolerance": replay_tolerance(device),
     }
 

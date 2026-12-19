@@ -175,3 +175,21 @@ def test_run_experiment_restores_deterministic_flag(tmp_path, stub_builder, monk
     assert torch.are_deterministic_algorithms_enabled() is True
     assert torch.is_deterministic_algorithms_warn_only_enabled() is True
     torch.use_deterministic_algorithms(False)
+
+
+def test_stub_act_k_equals_sequential_acts():
+    p, b = make_policy(), {"state": torch.rand(4, 4)}
+    torch.manual_seed(3)
+    seq = torch.stack([p.act(b) for _ in range(3)])
+    torch.manual_seed(3)
+    assert torch.equal(p.act_k(b, 3), seq)
+
+
+def test_val_subset_strided_deterministic_and_sized():
+    from vla_ft_lab.runs.trainer import val_subset
+    ds = StubDataset(100)
+    assert val_subset(ds, None) is ds and val_subset(ds, 100) is ds and val_subset(ds, 500) is ds
+    a = val_subset(ds, 7)
+    assert len(a) == 7 and a.indices[0] == 0 and a.indices[-1] == 99
+    assert list(a.indices) == list(val_subset(StubDataset(100, seed=1), 7).indices)
+    assert len(val_subset(ds, 1)) == 1

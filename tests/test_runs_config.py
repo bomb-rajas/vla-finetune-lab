@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from vla_ft_lab.runs.config import RunConfig, load_config
+from vla_ft_lab.runs.config import HF_FIELDS, RunConfig, load_config
 
 BASE = {"datasets": ["svla_so101_pickplace", "aloha_sim_insertion_human"]}
 
@@ -62,3 +62,52 @@ def test_dataset_weights_must_match_datasets_and_be_positive(weights):
 def test_new_numeric_fields_validated(field, value):
     with pytest.raises(ValidationError):
         RunConfig.model_validate({**BASE, field: value})
+
+
+def test_hf_fields_defaults_and_pins():
+    cfg = RunConfig.model_validate({**BASE, "backbone": "hf"})
+    assert cfg.hf_model_id == "HuggingFaceTB/SmolVLM-256M-Instruct"
+    assert cfg.hf_revision == "d039ab0d4b9311b617e8ffec1d06c8464364aeb3"
+    assert cfg.image_size == 512 and cfg.lora_r == 8 and cfg.lora_alpha == 16.0 and cfg.lora_targets is None
+    assert cfg.text_frozen is False
+
+
+@pytest.mark.parametrize("bad", [{"backbone": "hf", "lora_targets": "proj"}, {"backbone": "tiny", "lora_targets": "text_qv"}])
+def test_lora_targets_must_fit_backbone(bad):
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate({**BASE, **bad})
+
+
+@pytest.mark.parametrize("cell", ["head_only", "lora", "full", "vision_unfrozen"])
+def test_ablation_cells_load_and_are_hf(cell):
+    from pathlib import Path
+    cfg = load_config(Path(__file__).resolve().parents[1] / "configs" / "hf" / f"{cell}.yaml")
+    assert cfg.backbone == "hf" and cfg.hf_revision == BASE_REV
+    flags = (cfg.lora, cfg.text_frozen, cfg.vision_frozen)
+    expected = {"head_only": (False, True, True), "lora": (True, False, True),
+                "full": (False, False, True), "vision_unfrozen": (False, True, False)}[cell]
+    assert flags == expected
+
+
+BASE_REV = "d039ab0d4b9311b617e8ffec1d06c8464364aeb3"
+
+
+def test_feature_cache_needs_hf_and_frozen_vision():
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate({**BASE, "backbone": "hf", "feature_cache": True, "vision_frozen": False})
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate({**BASE, "feature_cache": True})
+    assert RunConfig.model_validate({**BASE, "backbone": "hf", "feature_cache": True}).feature_cache
+
+
+def test_hash_ignores_hf_fields_at_defaults():
+    # a pre-HF config dict must hash as before: the new fields are excluded while at default
+    cfg = RunConfig.model_validate(BASE)
+    assert cfg.config_hash() == RunConfig.model_validate({**BASE, "image_size": 512}).config_hash()
+    assert cfg.config_hash() != RunConfig.model_validate({**BASE, "image_size": 64}).config_hash()
+
+
+def test_hash_unchanged_while_val_max_windows_is_none():
+    # pinned from the pre-change code: an existing manifest must still replay
+    assert RunConfig.model_validate(BASE).config_hash() == "7c9b66d9a7d274ab8e901b32db1d2599a519fd80d2d2d3acc31cabef3c862852"
+    assert RunConfig.model_validate({**BASE, "val_max_windows": 512}).config_hash() != RunConfig.model_validate(BASE).config_hash()

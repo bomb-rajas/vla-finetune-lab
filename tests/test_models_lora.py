@@ -1,3 +1,4 @@
+import pytest
 import torch
 from torch import nn
 
@@ -38,3 +39,18 @@ def test_merge_equals_unmerged_output():
     merge_lora(net)
     assert torch.allclose(net(x), unmerged, atol=1e-5)
     assert all(m.merged for m in net.modules() if isinstance(m, LoRALinear))
+
+
+def test_must_contain_restricts_wrapped_paths():
+    net = nn.Module()
+    net.text_model = nn.Module()
+    net.vision_model = nn.Module()
+    net.text_model.q_proj = nn.Linear(4, 4)
+    net.vision_model.q_proj = nn.Linear(4, 4)
+    apply_lora(net, r=1, alpha=1, target_names=("q_proj",), must_contain="text_model")
+    assert [n for n, m in net.named_modules() if isinstance(m, LoRALinear)] == ["text_model.q_proj"]
+
+
+def test_no_match_raises():
+    with pytest.raises(ValueError, match="matched no Linear"):
+        apply_lora(_net(), r=2, alpha=4, target_names=("nope",))

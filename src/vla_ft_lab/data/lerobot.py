@@ -104,6 +104,7 @@ class ChunkDataset(Dataset):
         by_ep = {r["episode_index"]: r for r in rows}
         self._frames, self._act, self._state, self._mask, self._task = {}, {}, {}, {}, {}
         self.windows = []
+        self._prefix = str(root)  # frame_key must be unique across datasets in one run (episode ids repeat)
         for ep in eps:
             row = by_ep[ep]
             a, s = data[ep]
@@ -133,4 +134,5 @@ class ChunkDataset(Dataset):
             "action_mask": torch.from_numpy(self._mask[ep].copy()),
             "embodiment_id": torch.tensor(self.embodiment_id, dtype=torch.int64),
             "task": self._task[ep],
+            "frame_key": f"{self._prefix}|{ep}|{t}",
         }

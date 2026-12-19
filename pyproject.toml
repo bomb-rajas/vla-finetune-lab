@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-vlm = ["transformers>=4.45"]
+vlm = ["transformers>=5.27", "pillow"]  # pillow: the Idefics3 image processor falls back to its PIL backend
 dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]

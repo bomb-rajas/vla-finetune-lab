@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from torch.utils.data import ConcatDataset, Dataset, default_collate as collate
+from torch.utils.data import ConcatDataset, Dataset, Subset, default_collate as collate
 
 from vla_ft_lab.runs.config import RunConfig
 
@@ -68,8 +68,8 @@ def masked_sq_err(pred: torch.Tensor, gt: torch.Tensor, mask: torch.Tensor):
 
 def build_optimizer(policy: torch.nn.Module, cfg: RunConfig) -> torch.optim.Optimizer:
     named = [(n, p) for n, p in policy.named_parameters() if p.requires_grad]
-    vision = [p for n, p in named if "vision" in n]
-    rest = [p for n, p in named if "vision" not in n]
+    vision = [p for n, p in named if "vision" in n or "connector" in n]  # same split as set_trainable
+    rest = [p for n, p in named if not ("vision" in n or "connector" in n)]
     groups = [{"params": rest, "lr": cfg.lr}]
     if vision:
         groups.append({"params": vision, "lr": cfg.lr_vision})
@@ -168,6 +168,13 @@ def mean_action_table(ds, chunk: int = 256) -> dict:
     return {e: sums[e] / counts[e].clamp_min(1) for e in sums}
 
 
+def val_subset(ds, n: int | None):
+    """Evenly strided val windows. Depends only on (len, n), so it is identical across seeds and cells."""
+    if n is None or n >= len(ds):
+        return ds
+    return Subset(ds, np.unique(np.linspace(0, len(ds) - 1, n).round().astype(int)).tolist())
+
+
 @torch.no_grad()
 def evaluate(policy, ds, cfg: RunConfig, device: torch.device, baseline: dict) -> dict:
     """Val RMSE on normalised actions. Flow: K draws. Headline is mean-of-K (`val_rmse`); `val_rmse_single_draw` is the
@@ -183,7 +190,7 @@ def evaluate(policy, ds, cfg: RunConfig, device: torch.device, baseline: dict) -
     for start in range(0, len(ds), cfg.batch_size):
         batch = to_device(collate([ds[i] for i in range(start, min(start + cfg.batch_size, len(ds)))]), device)
         gt, mask, emb = batch["action"], batch["action_mask"], _emb_key(batch)
-        draws = torch.stack([policy.act(batch, steps=cfg.flow_steps) for _ in range(k)])  # [K,B,H,D]
+        draws = policy.act_k(batch, k, steps=cfg.flow_steps)  # [K,B,H,D]
         se, n = masked_sq_err(draws.mean(0), gt, mask)
         _add(mean_acc, emb, se, n)
         per_draw = torch.stack([masked_sq_err(d, gt, mask)[0] for d in draws])  # [K,B]
@@ -208,11 +215,11 @@ def evaluate(policy, ds, cfg: RunConfig, device: torch.device, baseline: dict) -
 
 
 class _ModelInputs(Dataset):
-    """Adds byte-level task `tokens`. With conditioning off, embodiment_id collapses to 0; with blind_ablation also
-    the task text is shared and the state zeroed. `embodiment` always keeps the true id for metric grouping."""
+    """Adds task `tokens`: byte-level, or from `tokenize` (the HF processor). With conditioning off, embodiment_id
+    collapses to 0; with blind_ablation also the task text is shared and the state zeroed. `embodiment` keeps the true id."""
 
-    def __init__(self, ds, condition_on_embodiment: bool, blind: bool = False):
-        self.ds, self.cond, self.blind = ds, condition_on_embodiment, blind
+    def __init__(self, ds, condition_on_embodiment: bool, blind: bool = False, tokenize=None):
+        self.ds, self.cond, self.blind, self.tokenize = ds, condition_on_embodiment, blind, tokenize
 
     @property
     def sizes(self) -> list[int]:
@@ -226,8 +233,11 @@ class _ModelInputs(Dataset):
         if self.blind:
             item["task"] = SHARED_TASK
             item["state"] = torch.zeros_like(item["state"])
-        ids = list(item["task"].encode("utf-8"))[:TASK_TOKENS]
-        item["tokens"] = torch.tensor(ids + [0] * (TASK_TOKENS - len(ids)), dtype=torch.long)
+        if self.tokenize is not None:
+            item["tokens"] = self.tokenize(item["task"])
+        else:
+            ids = list(item["task"].encode("utf-8"))[:TASK_TOKENS]
+            item["tokens"] = torch.tensor(ids + [0] * (TASK_TOKENS - len(ids)), dtype=torch.long)
         item["embodiment"] = item["embodiment_id"]
         if not self.cond:
             item["embodiment_id"] = torch.tensor(0, dtype=torch.int64)
@@ -237,23 +247,30 @@ class _ModelInputs(Dataset):
 def build_from_config(cfg: RunConfig):
     """Real data and model. Imports are lazy so the pure pieces above stay importable without them."""
     from vla_ft_lab.data.lerobot import EMBODIMENT_IDS, ChunkDataset
-    from vla_ft_lab.models import TinyVLM, VLAPolicy, apply_lora, set_trainable
+    from vla_ft_lab.models import HFBackbone, TinyVLM, VLAPolicy, apply_lora, set_trainable
 
-    if cfg.backbone != "tiny":
-        raise NotImplementedError("hf backbone is not wired: needs its own processor tokens; unverified here")
     root = Path(cfg.data_root)
     # Episode split and per-dataset normalisation (fitted on train episodes) both use split_seed, not the train seed.
     train_parts = [ChunkDataset(str(root / n), "train", cfg.horizon, seed=cfg.split_seed) for n in cfg.datasets]
     val_parts = [ChunkDataset(str(root / n), "val", cfg.horizon, seed=cfg.split_seed) for n in cfg.datasets]
-    backbone = TinyVLM()
+    if cfg.backbone == "hf":
+        backbone = HFBackbone(cfg.hf_model_id, cfg.hf_revision, image_size=cfg.image_size,
+                              feature_cache=cfg.feature_cache)
+        tokenize = backbone.tokenize
+    else:
+        backbone, tokenize = TinyVLM(), None
     policy = VLAPolicy(backbone, n_embodiments=max(EMBODIMENT_IDS.values()) + 1, emb_dim=EMB_DIM,
                        horizon=cfg.horizon, state_dim=14, head=cfg.head, hidden=HIDDEN)
     if cfg.lora:
-        apply_lora(policy.backbone, target_names=("proj",))  # TinyVLM has no q_proj/v_proj
-    set_trainable(policy, vision=not cfg.vision_frozen, backbone=not cfg.lora, lora=cfg.lora)
+        if (cfg.lora_targets or ("text_qv" if cfg.backbone == "hf" else "proj")) == "text_qv":
+            apply_lora(policy.backbone, cfg.lora_r, cfg.lora_alpha, ("q_proj", "v_proj"), must_contain="text_model")
+        else:
+            apply_lora(policy.backbone, cfg.lora_r, cfg.lora_alpha, ("proj",))
+    set_trainable(policy, vision=not cfg.vision_frozen, backbone=not cfg.lora and not cfg.text_frozen, lora=cfg.lora)
     cond = cfg.embodiment_conditioning
     blind = cfg.blind_ablation
-    return policy, _ModelInputs(ConcatDataset(train_parts), cond, blind), _ModelInputs(ConcatDataset(val_parts), cond, blind)
+    return (policy, _ModelInputs(ConcatDataset(train_parts), cond, blind, tokenize),
+            _ModelInputs(ConcatDataset(val_parts), cond, blind, tokenize))
 
 
 def run_experiment(cfg: RunConfig, out_dir, builder=None, resume: bool = True) -> dict:
@@ -277,6 +294,7 @@ def run_experiment(cfg: RunConfig, out_dir, builder=None, resume: bool = True) -
         }
         torch.manual_seed(cfg.seed)
         policy, train_ds, val_ds = builder(cfg)
+        val_ds = val_subset(val_ds, cfg.val_max_windows)
         model = param_stats(policy)
         run = train(policy, train_ds, cfg, out, device, resume=resume)
         metrics = evaluate(policy, val_ds, cfg, device, mean_action_table(train_ds))

@@ -1,0 +1,16 @@
+# Ablation (d, optional): vision encoder and connector trainable (lr_vision), text decoder frozen, no LoRA.
+name: hf_vision_unfrozen
+datasets: [svla_so101_pickplace, aloha_sim_insertion_human]
+backbone: hf
+head: flow
+lora: false
+text_frozen: true
+vision_frozen: false
+horizon: 8
+steps: 300
+batch_size: 8
+lr: 0.001
+flow_samples: 4
+checkpoint_every: 100
+device: cpu
+val_max_windows: 512

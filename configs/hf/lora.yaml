@@ -1,0 +1,19 @@
+# Ablation (b): LoRA (r=8, alpha=16) on text_model q_proj/v_proj; vision and connector frozen.
+name: hf_lora
+datasets: [svla_so101_pickplace, aloha_sim_insertion_human]
+backbone: hf
+head: flow
+lora: true
+lora_r: 8
+lora_alpha: 16
+lora_targets: text_qv
+vision_frozen: true
+horizon: 8
+steps: 300
+batch_size: 8
+lr: 0.001
+flow_samples: 4
+checkpoint_every: 100
+device: cpu
+feature_cache: true
+val_max_windows: 512

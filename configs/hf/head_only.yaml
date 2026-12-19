@@ -1,0 +1,17 @@
+# Ablation (a): whole SmolVLM backbone frozen, only head and embodiment train. No LoRA.
+name: hf_head_only
+datasets: [svla_so101_pickplace, aloha_sim_insertion_human]
+backbone: hf
+head: flow
+lora: false
+text_frozen: true
+vision_frozen: true
+horizon: 8
+steps: 300
+batch_size: 8
+lr: 0.001
+flow_samples: 4
+checkpoint_every: 100
+device: cpu
+feature_cache: true
+val_max_windows: 512

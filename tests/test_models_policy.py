@@ -60,3 +60,36 @@ def test_set_trainable_combinations():
     assert any(n.startswith("backbone.proj.") for n, q in p.named_parameters() if q.requires_grad)
     assert not any(n.startswith("backbone.vision.") for n, q in p.named_parameters() if q.requires_grad)
     assert n_trainable(p) > 0
+
+
+class _TwoLinearBackbone(torch.nn.Module):
+    feat_dim = 4
+
+    def __init__(self):
+        super().__init__()
+        self.vision = torch.nn.Linear(4, 4)
+        self.text = torch.nn.Linear(4, 4)
+
+
+def test_vision_lora_obeys_vision_flag():
+    # regression: `lora_` used to be checked first, so vision adapters trained with vision_frozen
+    p = VLAPolicy(_TwoLinearBackbone(), n_embodiments=2, emb_dim=4, horizon=2, state_dim=3)
+    apply_lora(p.backbone, r=1, alpha=1, target_names=("vision", "text"))
+    set_trainable(p, vision=False, backbone=False, lora=True)
+    req = {n: q.requires_grad for n, q in p.named_parameters()}
+    assert not req["backbone.vision.lora_A"] and not req["backbone.vision.lora_B"]
+    assert req["backbone.text.lora_A"] and req["backbone.text.lora_B"]
+    set_trainable(p, vision=True, backbone=False, lora=True)
+    assert all(q.requires_grad for n, q in p.named_parameters() if n.startswith("backbone.vision.lora_"))
+
+
+def test_act_k_equals_sequential_acts_and_runs_backbone_once():
+    p, b = _policy("flow"), _batch()
+    torch.manual_seed(7)
+    seq = torch.stack([p.act(b, steps=4) for _ in range(3)])
+    torch.manual_seed(7)
+    calls = []
+    p.backbone.register_forward_hook(lambda m, i, o: calls.append(1))
+    out = p.act_k(b, 3, steps=4)
+    assert out.shape == (3, B, H, D_MAX) and len(calls) == 1
+    assert torch.equal(out, seq)

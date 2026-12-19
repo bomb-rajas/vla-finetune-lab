@@ -1,0 +1,17 @@
+# Ablation (c): full fine-tune of the text decoder; vision encoder and connector frozen.
+# Full fine-tune of all ~256M params is skipped: AdamW state would need ~4 GB on an 8 GB machine.
+name: hf_full_text
+datasets: [svla_so101_pickplace, aloha_sim_insertion_human]
+backbone: hf
+head: flow
+lora: false
+vision_frozen: true
+horizon: 8
+steps: 300
+batch_size: 8
+lr: 0.001
+flow_samples: 4
+checkpoint_every: 100
+device: cpu
+feature_cache: true
+val_max_windows: 512

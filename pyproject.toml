@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-vlm = ["transformers>=5.27", "pillow"]  # pillow: the Idefics3 image processor falls back to its PIL backend
+vlm = ["transformers>=5.27", "pillow", "num2words"]  # pillow: Idefics3 image processor PIL backend; num2words: SmolVLMProcessor raises ImportError without it
 dev = ["pytest>=8"]
 
 [tool.setuptools.packages.find]

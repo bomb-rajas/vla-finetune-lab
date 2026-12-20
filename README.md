@@ -176,6 +176,8 @@ Not re-run: the 20-step real-data run from earlier versions (removed here), and 
 
 ## HF backbone (SmolVLM-256M-Instruct)
 
+Install the extra first: `pip install -e '.[dev,vlm]'` (the weights, about 0.5 GB, download from the Hugging Face Hub on first use).
+
 Ablation cells, each a config in `configs/hf/` (datasets: `svla_so101_pickplace`):
 
 | cell | config | what trains (besides head and embodiment) |
@@ -224,10 +226,14 @@ What the numbers say:
 What the seed controls (from `src/vla_ft_lab/runs/trainer.py`): `seed` sets `torch.manual_seed`, the model init (head, embodiment embedding, LoRA adapters), the batch order and the flow noise draws (`step_seed(seed, step)`). `split_seed` is fixed at 0 in all cells, so the episode split, the normalisation stats and the 512 val windows are identical across seeds. The sd is therefore training-run noise at one fixed data split. It does not include variation across data splits, and at n = 3 it is a rough estimate.
 
 Caveats:
+- The tiny random-init backbone from the first grid scores better (emb_l2 0.309, emb_flow 0.590) than every pretrained SmolVLM cell (0.73 to 0.77). The pooled 576-d SmolVLM feature (64x64 frames upsampled to 512) probably carries little visual information here, so the LoRA vs head-only gap sits inside a poorly performing regime. The cells are not a claim that the pretrained VLM helps.
+- All cells use lr 1e-3 with no warmup or schedule, including full fine-tuning of 135M decoder parameters. The LoRA vs full tie is at one untuned learning rate. No learning-rate sweep was run.
+- Cell naming: "frozen-encoder" here (`head_only`) freezes the whole backbone (vision, connector and LLM); "full" fine-tunes the text decoder only with vision and connector frozen. The cell that unfreezes vision was not run. The flow head is ported from the author's `fastflow-wam` repo (`heads.py`), not newly invented.
+- Only one baseline exists on the real VLM: the train-mean action. No L2-head cell and no SmolVLA run.
 - 300 steps only. The flow head may be undertrained; the tiny-backbone grid found flow behind L2, but no L2 cell was run on the real VLM.
 - The val set is a 512-window evenly strided subset of the held-out episodes, not all val windows.
 - Offline open-loop chunk error only. No rollouts or simulator success.
-- The manifests record git commit `6cf043e` with `dirty: true`. The HF code and `configs/hf/` were uncommitted when these runs were made, so they are not reproducible from that commit alone. A replay (`scripts/replay.py`) of these manifests was not run.
+- The manifests record git commit `6cf043e` with `dirty: true`. The HF code and `configs/hf/` were uncommitted when these runs were made, so they are not reproducible from that commit alone. Replay of `runs/hf/head_only_s0/manifest.json` (`OMP_NUM_THREADS=6 PYTHONPATH=src .venv/bin/python scripts/replay.py runs/hf/head_only_s0/manifest.json`, about 40 min, CPU) printed `REPLAY OK`; the other eight manifests were not replayed, and the thread count is not recorded in the manifests.
 - Not run: the vision-unfrozen cell (`configs/hf/vision_unfrozen.yaml`), the forgetting probe, SmolVLA baseline (see `docs/SMOLVLA_FEASIBILITY.md`), and any L2-head cell on the real VLM.
 
 Replay or re-run command (CPU, one job at a time, 6 threads per process):

@@ -193,7 +193,7 @@ Feature cache (`feature_cache: true`, needs `vision_frozen: true`): the post-con
 
 Timing probe (`scripts/hf_probe.py`, real weights from the local cache with `local_files_only`, `HF_HUB_OFFLINE=1`, lora cell, batch 4, forward+backward, no optimizer step, 5 steps each):
 
-- Loaded in 4.6 s (warm cache; 25.1 s on the first load). feat_dim 576, 64 image tokens per frame. LoRA cell in the probe config: 810,016 trainable of 228,909,664 params (0.354%); the grid LoRA cell trains 752,656 of 228,852,304 (0.33%) because the probe config used a different head size.
+- Loaded in 4.6 s (warm cache; 25.1 s on the first load). feat_dim 576, 64 image tokens per frame. LoRA cell in the probe config: 810,016 trainable of 228,909,664 params (0.354%); the grid LoRA cell trains 752,656 of 228,852,304 (0.33%) because the probe config used horizon 16 and a different head width.
 - CPU: steps 4.37, 4.40, 4.02, 4.11, 3.82 s; mean 4.14 s/step including the first step; 1,415 MB peak RSS (process max so far).
 - MPS: steps 2.35, 1.19, 1.15, 1.32, 1.74 s; mean 1.55 s/step including the first step; 1,579 MB driver-allocated at the end (current, not peak).
 - CPU with feature cache: steps 5.48, 1.33, 1.44, 1.13, 1.47 s. Step 1 fills the cache (vision runs); steps 2-5 are cache hits. Mean of steps 2-5 is 1.34 s vs 4.09 s uncached (same steps, no cache).
